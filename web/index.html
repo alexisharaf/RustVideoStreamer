@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>videostreamer — Rust/WASM плеер</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: #0c1016; color: #e6edf3; }
+    main { max-width: 1100px; margin: 0 auto; padding: 24px; }
+    h1 { font-size: 20px; margin: 0 0 16px; }
+    .bar { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
+    button { padding: 9px 16px; border-radius: 8px; border: 1px solid #3d4756;
+             background: #1f6feb; color: #fff; cursor: pointer; font-size: 14px; }
+    button:hover { filter: brightness(1.15); }
+    #audio { background: #238636; }
+    #status { color: #9aa7b5; font-size: 14px; }
+    .stage { background: #000; border: 1px solid #303a48; border-radius: 10px;
+             overflow: hidden; aspect-ratio: 16 / 9; display: grid; place-items: center; }
+    canvas { width: 100%; height: 100%; display: block; }
+    p { color: #9aa7b5; font-size: 13px; line-height: 1.5; }
+    code { background: #161b22; padding: 2px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>videostreamer — поток с веб-камеры и микрофона</h1>
+  <div class="bar">
+    <button id="connect" type="button">Подключиться</button>
+    <button id="audio" type="button">Включить звук</button>
+    <span id="status">загрузка…</span>
+  </div>
+  <div class="stage"><canvas id="video" width="1280" height="720"></canvas></div>
+  <p>
+    Видео приходит как JPEG и декодируется Rust→WASM модулем через
+    <code>createImageBitmap</code> → <code>VideoFrame</code> → <code>canvas</code>,
+    звук — через <code>WebAudio</code>. Внешний ffmpeg не используется.
+  </p>
+</main>
+<script type="module">
+  import init from './player.js';
+  const status = document.getElementById('status');
+  init().catch((err) => {
+    status.textContent = `ошибка WASM: ${err}`;
+    console.error(err);
+  });
+</script>
+</body>
+</html>
