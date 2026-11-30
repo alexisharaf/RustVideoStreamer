@@ -51,18 +51,17 @@
     Зелёные линии — размах сигнала, светлые — RMS. Видеопоток на эту страницу не отправляется.
   </p>
 </main>
-<script>
+<script type="module">
+import { createWaveform, storedState, rememberConnected } from './audiograph.js';
+
 (() => {
   'use strict';
 
-  const HEADER_LEN = 19;
   const KIND_AUDIO = 2;
   const SUPPORTED_VERSION = 2;
-  const COLUMN_MS = 20;
-  const COLUMN_PX = 3;
 
   const canvas = document.getElementById('graph');
-  const ctx = canvas.getContext('2d');
+  const waveform = createWaveform(canvas);
   const connectButton = document.getElementById('connect');
   const statusEl = document.getElementById('status');
   const levelEl = document.getElementById('level');
@@ -72,47 +71,43 @@
   const framesEl = document.getElementById('frames');
   const windowEl = document.getElementById('window');
 
-  let socket = null;
-  let manualClose = false;
-  let sampleRate = 0;
-  let channels = 1;
-  let framesPerColumn = 1;
-  let capacity = 300;
-  let columns = [];
-  let audioFrames = 0;
-  let acc = newAcc();
-  let pendingFrames = 0;
-  let lastStatsAt = 0;
-  let lastAudioAt = performance.now();
-
-  // Общий переключатель для всех вкладок (видео + аудиограф).
   const channel = new BroadcastChannel('videostreamer-connection');
   const clientId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
   let applyingRemote = false;
   let expectedClose = false;
+
+  let socket = null;
+  let manualClose = false;
+  let sampleRate = 0;
+  let channels = 1;
+  let lastAudioAt = performance.now();
+
+  function setStatus(text) {
+    statusEl.textContent = text;
+  }
 
   function notify(connected) {
     if (applyingRemote) return;
     channel.postMessage({ type: 'state', connected, source: clientId });
   }
 
-  function newAcc() {
-    return { min: 1, max: -1, sumSq: 0, count: 0 };
+  function updateStats(now) {
+    const s = waveform.stats();
+    framesEl.textContent = String(s.frames);
+    levelEl.textContent = s.hasSignal ? `${Math.round(s.rms * 100)}%` : '—';
+    peakEl.textContent = s.hasSignal ? `${Math.round(s.peak * 100)}%` : '—';
+    windowEl.textContent = `${s.windowSeconds.toFixed(1)} с`;
+    if (socket && s.frames > 0 && now - lastAudioAt > 1500) {
+      setStatus('аудиопоток отсутствует');
+    }
   }
-
-  function setStatus(text) {
-    statusEl.textContent = text;
-  }
+  setInterval(() => updateStats(performance.now()), 200);
+  updateStats(performance.now());
 
   function clearGraph() {
-    columns = [];
-    acc = newAcc();
-    pendingFrames = 0;
-    audioFrames = 0;
+    waveform.reset();
     lastAudioAt = performance.now();
-    framesEl.textContent = '0';
-    levelEl.textContent = '—';
-    peakEl.textContent = '—';
+    updateStats(performance.now());
   }
 
   function configure(msg) {
@@ -127,52 +122,11 @@
 
     sampleRate = Number(msg.sample_rate) || 48000;
     channels = Math.max(1, Number(msg.channels) || 1);
-    framesPerColumn = Math.max(1, Math.round(sampleRate * COLUMN_MS / 1000));
+    waveform.configure(sampleRate, channels);
     rateEl.textContent = `${(sampleRate / 1000).toFixed(1)} кГц`;
     channelsEl.textContent = String(channels);
-    clearGraph();
+    updateStats(performance.now());
     setStatus(msg.error ? `внимание: ${msg.error}` : 'ожидание аудиопотока…');
-  }
-
-  function pushColumn() {
-    if (acc.count === 0) return;
-    columns.push({
-      min: acc.min,
-      max: acc.max,
-      rms: Math.sqrt(acc.sumSq / acc.count),
-    });
-    if (columns.length > capacity) columns.splice(0, columns.length - capacity);
-    acc = newAcc();
-  }
-
-  function feedAudio(view, byteOffset) {
-    const totalSamples = Math.floor((view.byteLength - byteOffset) / 2);
-    const frames = Math.floor(totalSamples / channels);
-    if (frames === 0) return;
-
-    lastAudioAt = performance.now();
-    audioFrames++;
-    if (audioFrames === 1) setStatus('аудиопоток активен');
-
-    // Интерливированные каналы сводим в моно: усредняем сэмплы одного кадра.
-    for (let frame = 0; frame < frames; frame++) {
-      let sum = 0;
-      const base = byteOffset + frame * channels * 2;
-      for (let ch = 0; ch < channels; ch++) {
-        sum += view.getInt16(base + ch * 2, true);
-      }
-      const value = sum / channels / 32768;
-
-      if (value < acc.min) acc.min = value;
-      if (value > acc.max) acc.max = value;
-      acc.sumSq += value * value;
-      acc.count++;
-
-      if (++pendingFrames >= framesPerColumn) {
-        pushColumn();
-        pendingFrames = 0;
-      }
-    }
   }
 
   function onMessage(event) {
@@ -191,10 +145,14 @@
     if (!(data instanceof ArrayBuffer)) return;
 
     const view = new DataView(data);
-    if (view.byteLength < HEADER_LEN) return;
+    if (view.byteLength < 19) return;
     if (view.getUint8(0) !== KIND_AUDIO) return;
     if (sampleRate === 0) return;
-    feedAudio(view, HEADER_LEN);
+
+    lastAudioAt = performance.now();
+    const before = waveform.stats().frames;
+    waveform.push(view);
+    if (before === 0 && waveform.stats().frames > 0) setStatus('аудиопоток активен');
   }
 
   function connect() {
@@ -209,6 +167,7 @@
     setStatus('подключение…');
     connectButton.textContent = 'Отключиться';
     notify(true);
+    rememberConnected(true);
 
     ws.onopen = () => {
       if (socket === ws) setStatus('ожидание аудиопотока…');
@@ -221,6 +180,7 @@
       if (socket !== ws) return;
       socket = null;
       connectButton.textContent = 'Подключиться';
+      rememberConnected(false);
       setStatus(manualClose ? 'отключено' : 'соединение закрыто');
       manualClose = false;
       if (!expectedClose && !applyingRemote) notify(false);
@@ -234,6 +194,7 @@
     manualClose = true;
     expectedClose = true;
     notify(false);
+    rememberConnected(false);
     socket.close();
   }
 
@@ -257,88 +218,11 @@
   };
   channel.postMessage({ type: 'hello', source: clientId });
 
-  function resize() {
-    const rect = canvas.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.round(rect.width * dpr));
-    canvas.height = Math.max(1, Math.round(rect.height * dpr));
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    capacity = Math.max(1, Math.ceil(rect.width / COLUMN_PX));
-    if (columns.length > capacity) columns.splice(0, columns.length - capacity);
-    windowEl.textContent = `${((capacity * COLUMN_MS) / 1000).toFixed(1)} с`;
-  }
-  window.addEventListener('resize', resize);
-  resize();
-
-  function drawGrid(width, height) {
-    ctx.fillStyle = '#05080d';
-    ctx.fillRect(0, 0, width, height);
-
-    ctx.strokeStyle = 'rgba(139, 148, 158, 0.16)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (const level of [-1, -0.5, 0, 0.5, 1]) {
-      const y = Math.round(height / 2 - level * height * 0.46) + 0.5;
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-    }
-    const verticalStep = Math.max(48, Math.round(width / 8));
-    for (let x = 0; x <= width; x += verticalStep) {
-      ctx.moveTo(Math.round(x) + 0.5, 0);
-      ctx.lineTo(Math.round(x) + 0.5, height);
-    }
-    ctx.stroke();
-  }
-
-  function render(now) {
-    const rect = canvas.getBoundingClientRect();
-    const width = rect.width;
-    const height = rect.height;
-    const mid = height / 2;
-    const amp = height * 0.46;
-    const step = width / capacity;
-
-    drawGrid(width, height);
-
-    const visible = columns.slice(-capacity);
-    for (let i = 0; i < visible.length; i++) {
-      const col = visible[i];
-      const x = width - (visible.length - i) * step + step / 2;
-      const alpha = 0.25 + 0.75 * (i / Math.max(1, visible.length - 1));
-
-      ctx.lineWidth = Math.max(1, step * 0.7);
-      ctx.strokeStyle = `rgba(63, 185, 145, ${alpha})`;
-      ctx.beginPath();
-      ctx.moveTo(x, mid - col.max * amp);
-      ctx.lineTo(x, mid - col.min * amp);
-      ctx.stroke();
-
-      ctx.lineWidth = Math.max(1, step * 0.35);
-      ctx.strokeStyle = `rgba(230, 237, 243, ${alpha})`;
-      ctx.beginPath();
-      ctx.moveTo(x, mid - col.rms * amp);
-      ctx.lineTo(x, mid + col.rms * amp);
-      ctx.stroke();
-    }
-
-    if (now - lastStatsAt > 200) {
-      lastStatsAt = now;
-      framesEl.textContent = String(audioFrames);
-      const last = columns[columns.length - 1];
-      levelEl.textContent = last ? `${Math.round(last.rms * 100)}%` : '—';
-      peakEl.textContent = last
-        ? `${Math.round(Math.max(Math.abs(last.min), Math.abs(last.max)) * 100)}%`
-        : '—';
-      if (socket && audioFrames > 0 && now - lastAudioAt > 1500) {
-        setStatus('аудиопоток отсутствует');
-      }
-    }
-
-    requestAnimationFrame(render);
-  }
-  requestAnimationFrame(render);
-
-  connect();
+  // Первый визит подключается сразу; после явного отключения — только по кнопке.
+  if (storedState() !== false) connect();
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted && storedState() !== false && !socket) connect();
+  });
 })();
 </script>
 </body>

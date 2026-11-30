@@ -18,6 +18,10 @@
     #status { color: #9aa7b5; font-size: 14px; }
     .stage { background: #000; border: 1px solid #303a48; border-radius: 10px;
              overflow: hidden; aspect-ratio: 16 / 9; display: grid; place-items: center; }
+    .graph-title { font-size: 14px; color: #9aa7b5; margin: 20px 0 8px; }
+    .graph-stage { display: block; height: 200px; aspect-ratio: auto; }
+    .legend { position: absolute; left: 12px; top: 10px; font-size: 12px;
+              color: #8b949e; pointer-events: none; }
     canvas { width: 100%; height: 100%; display: block; }
     p { color: #9aa7b5; font-size: 13px; line-height: 1.5; }
     code { background: #161b22; padding: 2px 5px; border-radius: 4px; }
@@ -33,6 +37,11 @@
     <span id="status">загрузка…</span>
   </div>
   <div class="stage"><canvas id="video" width="1280" height="720"></canvas></div>
+  <div class="graph-title">График звука</div>
+  <div class="stage graph-stage">
+    <canvas id="audio-graph"></canvas>
+    <div class="legend">звук в реальном времени</div>
+  </div>
   <p>
     Видео приходит как JPEG и декодируется Rust→WASM модулем через
     <code>createImageBitmap</code> → <code>VideoFrame</code> → <code>canvas</code>,
@@ -41,6 +50,7 @@
 </main>
 <script type="module">
   import init from './player.js';
+  import { createWaveform, storedState, rememberConnected } from './audiograph.js';
   const status = document.getElementById('status');
 
   // Канал создаём только после инициализации WASM: его обработчик кнопки должен быть готов.
@@ -48,7 +58,10 @@
     const channel = new BroadcastChannel('videostreamer-connection');
     const clientId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
     const button = document.getElementById('connect');
+    const waveform = createWaveform(document.getElementById('audio-graph'));
     let applyingRemote = false;
+    let graphWs = null;
+    let graphGeneration = 0;
 
     const isConnected = () => button.textContent.trim() === 'Отключиться';
 
@@ -57,7 +70,60 @@
       channel.postMessage({ type: 'state', connected: isConnected(), source: clientId });
     }
 
-    new MutationObserver(notify).observe(button, {
+    function openGraph() {
+      if (graphWs) return;
+      const generation = ++graphGeneration;
+      const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${scheme}://${location.host}/ws/audio`);
+      ws.binaryType = 'arraybuffer';
+      graphWs = ws;
+
+      ws.onmessage = (event) => {
+        if (ws !== graphWs || generation !== graphGeneration) return;
+        const data = event.data;
+        if (typeof data === 'string') {
+          try {
+            const cfg = JSON.parse(data);
+            if (cfg.version !== undefined && cfg.version !== 2) return;
+            if (cfg.audio_format !== undefined && cfg.audio_format !== 's16le') return;
+            waveform.configure(cfg.sample_rate, cfg.channels);
+          } catch (err) {
+            console.error('audio graph config:', err);
+          }
+          return;
+        }
+        if (!(data instanceof ArrayBuffer)) return;
+        const view = new DataView(data);
+        if (view.byteLength >= 19 && view.getUint8(0) === 2) waveform.push(view);
+      };
+
+      ws.onerror = () => console.error('audio graph WebSocket error');
+      ws.onclose = () => {
+        if (ws !== graphWs) return;
+        graphWs = null;
+        waveform.reset();
+      };
+    }
+
+    function closeGraph() {
+      graphGeneration++;
+      if (!graphWs) return;
+      const ws = graphWs;
+      graphWs = null;
+      waveform.reset();
+      ws.close();
+    }
+
+    function syncGraph() {
+      if (isConnected()) openGraph();
+      else closeGraph();
+    }
+
+    new MutationObserver(() => {
+      rememberConnected(isConnected());
+      notify();
+      syncGraph();
+    }).observe(button, {
       childList: true,
       characterData: true,
       subtree: true,
@@ -79,6 +145,15 @@
     };
 
     channel.postMessage({ type: 'hello', source: clientId });
+
+    // Возврат назад по истории может перезагрузить страницу — восстановим подключение.
+    if (storedState() === true && !isConnected()) button.click();
+    syncGraph();
+    window.addEventListener('pageshow', (event) => {
+      if (!event.persisted) return;
+      if (storedState() === true && !isConnected()) button.click();
+      syncGraph();
+    });
   }).catch((err) => {
     status.textContent = `ошибка WASM: ${err}`;
     console.error(err);

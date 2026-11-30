@@ -35,6 +35,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/audiograph", get(audiograph))
+        .route("/audiograph.js", get(audiograph_js))
         .route("/player.js", get(player_js))
         .route("/player_bg.wasm", get(player_wasm))
         .route("/ws", get(ws_handler))
@@ -73,6 +74,16 @@ async fn html_asset(dir: &PathBuf, name: &str, fallback: &'static str) -> Respon
         )
             .into_response(),
     }
+}
+
+async fn audiograph_js(State(state): State<AppState>) -> Response {
+    read_asset(
+        &state.web_dir,
+        "audiograph.js",
+        "application/javascript; charset=utf-8",
+    )
+    .await
+    .unwrap_or_else(|_| missing_asset("audiograph.js — общий модуль графика"))
 }
 
 async fn player_js(State(state): State<AppState>) -> Response {
