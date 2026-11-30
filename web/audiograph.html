@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>videostreamer — аудиограф</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: #0c1016; color: #e6edf3; }
+    main { max-width: 1100px; margin: 0 auto; padding: 24px; }
+    h1 { font-size: 20px; margin: 0 0 16px; }
+    .bar { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
+    button, a.button { padding: 9px 16px; border-radius: 8px; border: 1px solid #3d4756;
+                       background: #1f6feb; color: #fff; cursor: pointer; font-size: 14px; }
+    button:hover, a.button:hover { filter: brightness(1.15); }
+    a.button { background: #21262d; text-decoration: none; display: inline-flex; align-items: center; }
+    #status { color: #9aa7b5; font-size: 14px; }
+    .stage { position: relative; height: 320px; background: #05080d;
+             border: 1px solid #303a48; border-radius: 10px; overflow: hidden; }
+    canvas { width: 100%; height: 100%; display: block; }
+    .legend { position: absolute; left: 12px; top: 10px; font-size: 12px;
+              color: #8b949e; pointer-events: none; }
+    .stats { display: flex; gap: 24px; flex-wrap: wrap; margin-top: 14px;
+             font-size: 14px; color: #9aa7b5; }
+    .stats b { color: #e6edf3; font-variant-numeric: tabular-nums; }
+    p { color: #9aa7b5; font-size: 13px; line-height: 1.5; }
+    code { background: #161b22; padding: 2px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>videostreamer — аудиограф</h1>
+  <div class="bar">
+    <button id="connect" type="button">Подключиться</button>
+    <a class="button" href="/">Видеоплеер</a>
+    <span id="status">подключение…</span>
+  </div>
+  <div class="stage">
+    <canvas id="graph"></canvas>
+    <div class="legend">амплитуда · последние <span id="window">—</span></div>
+  </div>
+  <div class="stats">
+    <span>уровень (RMS): <b id="level">—</b></span>
+    <span>пик: <b id="peak">—</b></span>
+    <span>частота: <b id="rate">—</b></span>
+    <span>каналы: <b id="channels">—</b></span>
+    <span>аудиокадров: <b id="frames">0</b></span>
+  </div>
+  <p>
+    График строится по PCM s16le, который сервер отдаёт через <code>/ws/audio</code>.
+    Зелёные линии — размах сигнала, светлые — RMS. Видеопоток на эту страницу не отправляется.
+  </p>
+</main>
+<script>
+(() => {
+  'use strict';
+
+  const HEADER_LEN = 19;
+  const KIND_AUDIO = 2;
+  const SUPPORTED_VERSION = 2;
+  const COLUMN_MS = 20;
+  const COLUMN_PX = 3;
+
+  const canvas = document.getElementById('graph');
+  const ctx = canvas.getContext('2d');
+  const connectButton = document.getElementById('connect');
+  const statusEl = document.getElementById('status');
+  const levelEl = document.getElementById('level');
+  const peakEl = document.getElementById('peak');
+  const rateEl = document.getElementById('rate');
+  const channelsEl = document.getElementById('channels');
+  const framesEl = document.getElementById('frames');
+  const windowEl = document.getElementById('window');
+
+  let socket = null;
+  let manualClose = false;
+  let sampleRate = 0;
+  let channels = 1;
+  let framesPerColumn = 1;
+  let capacity = 300;
+  let columns = [];
+  let audioFrames = 0;
+  let acc = newAcc();
+  let pendingFrames = 0;
+  let lastStatsAt = 0;
+  let lastAudioAt = performance.now();
+
+  // Общий переключатель для всех вкладок (видео + аудиограф).
+  const channel = new BroadcastChannel('videostreamer-connection');
+  const clientId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+  let applyingRemote = false;
+  let expectedClose = false;
+
+  function notify(connected) {
+    if (applyingRemote) return;
+    channel.postMessage({ type: 'state', connected, source: clientId });
+  }
+
+  function newAcc() {
+    return { min: 1, max: -1, sumSq: 0, count: 0 };
+  }
+
+  function setStatus(text) {
+    statusEl.textContent = text;
+  }
+
+  function clearGraph() {
+    columns = [];
+    acc = newAcc();
+    pendingFrames = 0;
+    audioFrames = 0;
+    lastAudioAt = performance.now();
+    framesEl.textContent = '0';
+    levelEl.textContent = '—';
+    peakEl.textContent = '—';
+  }
+
+  function configure(msg) {
+    if (msg.version !== undefined && msg.version !== SUPPORTED_VERSION) {
+      setStatus(`несовместимая версия протокола: ${msg.version}`);
+      return;
+    }
+    if (msg.audio_format !== undefined && msg.audio_format !== 's16le') {
+      setStatus(`неизвестный формат аудио: ${msg.audio_format}`);
+      return;
+    }
+
+    sampleRate = Number(msg.sample_rate) || 48000;
+    channels = Math.max(1, Number(msg.channels) || 1);
+    framesPerColumn = Math.max(1, Math.round(sampleRate * COLUMN_MS / 1000));
+    rateEl.textContent = `${(sampleRate / 1000).toFixed(1)} кГц`;
+    channelsEl.textContent = String(channels);
+    clearGraph();
+    setStatus(msg.error ? `внимание: ${msg.error}` : 'ожидание аудиопотока…');
+  }
+
+  function pushColumn() {
+    if (acc.count === 0) return;
+    columns.push({
+      min: acc.min,
+      max: acc.max,
+      rms: Math.sqrt(acc.sumSq / acc.count),
+    });
+    if (columns.length > capacity) columns.splice(0, columns.length - capacity);
+    acc = newAcc();
+  }
+
+  function feedAudio(view, byteOffset) {
+    const totalSamples = Math.floor((view.byteLength - byteOffset) / 2);
+    const frames = Math.floor(totalSamples / channels);
+    if (frames === 0) return;
+
+    lastAudioAt = performance.now();
+    audioFrames++;
+    if (audioFrames === 1) setStatus('аудиопоток активен');
+
+    // Интерливированные каналы сводим в моно: усредняем сэмплы одного кадра.
+    for (let frame = 0; frame < frames; frame++) {
+      let sum = 0;
+      const base = byteOffset + frame * channels * 2;
+      for (let ch = 0; ch < channels; ch++) {
+        sum += view.getInt16(base + ch * 2, true);
+      }
+      const value = sum / channels / 32768;
+
+      if (value < acc.min) acc.min = value;
+      if (value > acc.max) acc.max = value;
+      acc.sumSq += value * value;
+      acc.count++;
+
+      if (++pendingFrames >= framesPerColumn) {
+        pushColumn();
+        pendingFrames = 0;
+      }
+    }
+  }
+
+  function onMessage(event) {
+    const data = event.data;
+    if (typeof data === 'string') {
+      let msg;
+      try {
+        msg = JSON.parse(data);
+      } catch (err) {
+        setStatus(`неверная конфигурация: ${err}`);
+        return;
+      }
+      configure(msg);
+      return;
+    }
+    if (!(data instanceof ArrayBuffer)) return;
+
+    const view = new DataView(data);
+    if (view.byteLength < HEADER_LEN) return;
+    if (view.getUint8(0) !== KIND_AUDIO) return;
+    if (sampleRate === 0) return;
+    feedAudio(view, HEADER_LEN);
+  }
+
+  function connect() {
+    if (socket) return;
+    manualClose = false;
+    expectedClose = false;
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${scheme}://${location.host}/ws/audio`);
+    ws.binaryType = 'arraybuffer';
+    socket = ws;
+    lastAudioAt = performance.now();
+    setStatus('подключение…');
+    connectButton.textContent = 'Отключиться';
+    notify(true);
+
+    ws.onopen = () => {
+      if (socket === ws) setStatus('ожидание аудиопотока…');
+    };
+    ws.onmessage = onMessage;
+    ws.onerror = () => {
+      if (socket === ws) setStatus('ошибка WebSocket');
+    };
+    ws.onclose = () => {
+      if (socket !== ws) return;
+      socket = null;
+      connectButton.textContent = 'Подключиться';
+      setStatus(manualClose ? 'отключено' : 'соединение закрыто');
+      manualClose = false;
+      if (!expectedClose && !applyingRemote) notify(false);
+      expectedClose = false;
+      clearGraph();
+    };
+  }
+
+  function disconnect() {
+    if (!socket) return;
+    manualClose = true;
+    expectedClose = true;
+    notify(false);
+    socket.close();
+  }
+
+  function applyRemote(connected) {
+    applyingRemote = true;
+    if (connected) connect();
+    else disconnect();
+    applyingRemote = false;
+  }
+
+  connectButton.addEventListener('click', () => socket ? disconnect() : connect());
+
+  channel.onmessage = (event) => {
+    const msg = event.data;
+    if (!msg || msg.source === clientId) return;
+    if (msg.type === 'hello') {
+      notify(Boolean(socket));
+      return;
+    }
+    if (msg.type === 'state') applyRemote(Boolean(msg.connected));
+  };
+  channel.postMessage({ type: 'hello', source: clientId });
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(rect.width * dpr));
+    canvas.height = Math.max(1, Math.round(rect.height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    capacity = Math.max(1, Math.ceil(rect.width / COLUMN_PX));
+    if (columns.length > capacity) columns.splice(0, columns.length - capacity);
+    windowEl.textContent = `${((capacity * COLUMN_MS) / 1000).toFixed(1)} с`;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function drawGrid(width, height) {
+    ctx.fillStyle = '#05080d';
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.strokeStyle = 'rgba(139, 148, 158, 0.16)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const level of [-1, -0.5, 0, 0.5, 1]) {
+      const y = Math.round(height / 2 - level * height * 0.46) + 0.5;
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+    }
+    const verticalStep = Math.max(48, Math.round(width / 8));
+    for (let x = 0; x <= width; x += verticalStep) {
+      ctx.moveTo(Math.round(x) + 0.5, 0);
+      ctx.lineTo(Math.round(x) + 0.5, height);
+    }
+    ctx.stroke();
+  }
+
+  function render(now) {
+    const rect = canvas.getBoundingClientRect();
+    const width = rect.width;
+    const height = rect.height;
+    const mid = height / 2;
+    const amp = height * 0.46;
+    const step = width / capacity;
+
+    drawGrid(width, height);
+
+    const visible = columns.slice(-capacity);
+    for (let i = 0; i < visible.length; i++) {
+      const col = visible[i];
+      const x = width - (visible.length - i) * step + step / 2;
+      const alpha = 0.25 + 0.75 * (i / Math.max(1, visible.length - 1));
+
+      ctx.lineWidth = Math.max(1, step * 0.7);
+      ctx.strokeStyle = `rgba(63, 185, 145, ${alpha})`;
+      ctx.beginPath();
+      ctx.moveTo(x, mid - col.max * amp);
+      ctx.lineTo(x, mid - col.min * amp);
+      ctx.stroke();
+
+      ctx.lineWidth = Math.max(1, step * 0.35);
+      ctx.strokeStyle = `rgba(230, 237, 243, ${alpha})`;
+      ctx.beginPath();
+      ctx.moveTo(x, mid - col.rms * amp);
+      ctx.lineTo(x, mid + col.rms * amp);
+      ctx.stroke();
+    }
+
+    if (now - lastStatsAt > 200) {
+      lastStatsAt = now;
+      framesEl.textContent = String(audioFrames);
+      const last = columns[columns.length - 1];
+      levelEl.textContent = last ? `${Math.round(last.rms * 100)}%` : '—';
+      peakEl.textContent = last
+        ? `${Math.round(Math.max(Math.abs(last.min), Math.abs(last.max)) * 100)}%`
+        : '—';
+      if (socket && audioFrames > 0 && now - lastAudioAt > 1500) {
+        setStatus('аудиопоток отсутствует');
+      }
+    }
+
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+
+  connect();
+})();
+</script>
+</body>
+</html>

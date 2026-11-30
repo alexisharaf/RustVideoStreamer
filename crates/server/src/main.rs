@@ -127,12 +127,13 @@ async fn main() -> Result<()> {
 
     let state = web::AppState {
         hub: video_tx,
+        audio_hub: audio_tx.clone(),
         config_json,
         web_dir: Arc::new(web_dir),
     };
 
-    // Аудио-канал пока не подключён к WebSocket separately: оба потока мультиплексируются
-    // в одном hub'е ниже.
+    // Обычный плеер получает видео и звук из одного hub'а. Аудиограф подписывается
+    // на audio_hub напрямую, чтобы не передавать лишние видеокадры.
     let multiplexed = state.clone();
     tokio::spawn(async move {
         let mut rx = audio_tx.subscribe();

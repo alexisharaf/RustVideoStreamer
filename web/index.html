@@ -10,9 +10,10 @@
     main { max-width: 1100px; margin: 0 auto; padding: 24px; }
     h1 { font-size: 20px; margin: 0 0 16px; }
     .bar { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
-    button { padding: 9px 16px; border-radius: 8px; border: 1px solid #3d4756;
+    button, a.button { padding: 9px 16px; border-radius: 8px; border: 1px solid #3d4756;
              background: #1f6feb; color: #fff; cursor: pointer; font-size: 14px; }
-    button:hover { filter: brightness(1.15); }
+    button:hover, a.button:hover { filter: brightness(1.15); }
+    a.button { background: #21262d; text-decoration: none; display: inline-flex; align-items: center; }
     #audio { background: #238636; }
     #status { color: #9aa7b5; font-size: 14px; }
     .stage { background: #000; border: 1px solid #303a48; border-radius: 10px;
@@ -28,6 +29,7 @@
   <div class="bar">
     <button id="connect" type="button">Подключиться</button>
     <button id="audio" type="button">Включить звук</button>
+    <a class="button" href="/audiograph">Аудиограф</a>
     <span id="status">загрузка…</span>
   </div>
   <div class="stage"><canvas id="video" width="1280" height="720"></canvas></div>
@@ -40,7 +42,44 @@
 <script type="module">
   import init from './player.js';
   const status = document.getElementById('status');
-  init().catch((err) => {
+
+  // Канал создаём только после инициализации WASM: его обработчик кнопки должен быть готов.
+  init().then(() => {
+    const channel = new BroadcastChannel('videostreamer-connection');
+    const clientId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+    const button = document.getElementById('connect');
+    let applyingRemote = false;
+
+    const isConnected = () => button.textContent.trim() === 'Отключиться';
+
+    function notify() {
+      if (applyingRemote) return;
+      channel.postMessage({ type: 'state', connected: isConnected(), source: clientId });
+    }
+
+    new MutationObserver(notify).observe(button, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+
+    channel.onmessage = (event) => {
+      const msg = event.data;
+      if (!msg || msg.source === clientId) return;
+      if (msg.type === 'hello') {
+        notify();
+        return;
+      }
+      if (msg.type !== 'state' || Boolean(msg.connected) === isConnected()) return;
+      applyingRemote = true;
+      button.click();
+      queueMicrotask(() => {
+        applyingRemote = false;
+      });
+    };
+
+    channel.postMessage({ type: 'hello', source: clientId });
+  }).catch((err) => {
     status.textContent = `ошибка WASM: ${err}`;
     console.error(err);
   });

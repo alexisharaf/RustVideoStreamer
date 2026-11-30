@@ -11,7 +11,7 @@ HTTP/WebSocket-сервер. Плеер в браузере написан на 
 Webcam (nokhwa) ──RGB24──▶ mozjpeg ──JPEG─────────────┐
 Microphone (cpal) ─────────PCM s16le───────────────────┼─▶ WebSocket ─▶ WASM ─▶ canvas / AudioContext
                                                        │
-Axum + Tokio HTTP-сервер: /, /player.js, /player_bg.wasm, /ws
+Axum + Tokio HTTP-сервер: /, /audiograph, /player.js, /player_bg.wasm, /ws, /ws/audio
 ```
 
 ## Требования
@@ -113,6 +113,13 @@ cargo run --release -p videostreamer-server -- \
 Звук выключен по умолчанию: кнопка переключает `GainNode` и меняет надпись на
 **Выключить звук**. Повторное нажатие снова заглушает поток.
 
+Страница `http://localhost:8080/audiograph` показывает график транслируемого звука
+в реальном времени. Она сама подключается к `/ws/audio` и получает только аудиокадры,
+не скачивая видеопоток.
+
+Кнопка подключения общая для обеих страниц: через `BroadcastChannel` нажатие на видеоплеере
+или аудиографе синхронно подключает/отключает обе вкладки.
+
 Доступные флаги:
 
 | Флаг | По умолчанию | Назначение |
@@ -126,7 +133,7 @@ cargo run --release -p videostreamer-server -- \
 | `--width`, `--height` | `1280`, `720` | желаемое разрешение (фактическое берётся от камеры) |
 | `--fps` | `30` | частота кадров |
 | `--jpeg-quality` | `80` | качество JPEG, 1–100 |
-| `--web-dir` | `./web` | каталог с `index.html`, `player.js`, `player_bg.wasm` |
+| `--web-dir` | `./web` | каталог с `index.html`, `audiograph.html`, `player.js`, `player_bg.wasm` |
 
 ## Протокол
 
@@ -144,6 +151,7 @@ cargo run --release -p videostreamer-server -- \
 | 19 | … | JPEG (для видео) или PCM s16le (для аудио) |
 
 Версия протокола — `2`. Клиент проверяет её и отказывается декодировать несовместимый поток.
+Обычный плеер получает все кадры через `/ws`, аудиограф — только аудиокадры через `/ws/audio`.
 
 ## Ограничения
 

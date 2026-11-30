@@ -13,31 +13,63 @@ use axum::{
 };
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::broadcast;
-use videostreamer_protocol::StreamConfig;
+use videostreamer_protocol::{StreamConfig, KIND_AUDIO};
 
 #[derive(Clone)]
 pub struct AppState {
+    /// Видео + аудио для обычного плеера.
     pub hub: broadcast::Sender<Arc<[u8]>>,
+    /// Только аудио — для страницы аудиографа.
+    pub audio_hub: broadcast::Sender<Arc<[u8]>>,
     pub config_json: Arc<String>,
     pub web_dir: Arc<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+enum StreamFeed {
+    All,
+    AudioOnly,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/audiograph", get(audiograph))
         .route("/player.js", get(player_js))
         .route("/player_bg.wasm", get(player_wasm))
         .route("/ws", get(ws_handler))
+        .route("/ws/audio", get(audio_ws_handler))
         .with_state(state)
 }
 
 async fn index(State(state): State<AppState>) -> Response {
-    match read_asset(&state.web_dir, "index.html", "text/html; charset=utf-8").await {
+    html_asset(
+        &state.web_dir,
+        "index.html",
+        "<h1>videostreamer</h1><p>Положите web/index.html в каталог --web-dir.</p>",
+    )
+    .await
+}
+
+async fn audiograph(State(state): State<AppState>) -> Response {
+    html_asset(
+        &state.web_dir,
+        "audiograph.html",
+        "<h1>Аудиограф</h1><p>Положите web/audiograph.html в каталог --web-dir.</p>",
+    )
+    .await
+}
+
+async fn html_asset(dir: &PathBuf, name: &str, fallback: &'static str) -> Response {
+    match read_asset(dir, name, "text/html; charset=utf-8").await {
         Ok(response) => response,
         Err(_) => (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"))],
-            "<h1>videostreamer</h1><p>Положите web/index.html в каталог --web-dir.</p>",
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            )],
+            fallback,
         )
             .into_response(),
     }
@@ -82,21 +114,34 @@ fn missing_asset(message: &str) -> Response {
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, StreamFeed::All))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState) {
+async fn audio_ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    ws.on_upgrade(move |socket| handle_socket(socket, state, StreamFeed::AudioOnly))
+}
+
+async fn handle_socket(mut socket: WebSocket, state: AppState, feed: StreamFeed) {
     let config = Message::Text(state.config_json.as_str().into());
     if socket.send(config).await.is_err() {
         return;
     }
 
-    let mut rx = state.hub.subscribe();
+    let mut rx = match feed {
+        StreamFeed::All => state.hub.subscribe(),
+        StreamFeed::AudioOnly => state.audio_hub.subscribe(),
+    };
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 match msg {
                     Ok(data) => {
+                        // Аудиограф не должен скачивать видеокадры, которые он всё равно игнорирует.
+                        if matches!(feed, StreamFeed::AudioOnly)
+                            && data.first() != Some(&KIND_AUDIO)
+                        {
+                            continue;
+                        }
                         if socket.send(Message::Binary(data.to_vec().into())).await.is_err() {
                             break;
                         }
